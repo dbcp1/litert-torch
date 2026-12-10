@@ -21,53 +21,152 @@ from litert_lm_builder.runtime.proto import llm_metadata_pb2
 from litert_lm_builder.runtime.proto import llm_model_type_pb2
 
 INKLING2_EOS_TOKEN_ID = 200006  # <|content_model_end_sampling|>
+INKLING2_PAD_TOKEN = "<|endoftext|>"
+INKLING2_MIN_RUNTIME_VERSION = "0.21.0"
 
-# MiniJinja-compatible Inkling-2 chat template (avoids Jinja2 `namespace()`,
-# `raise_exception()`, and `{% generation %}` unsupported by MiniJinja).
-# Supports both plain string content and LiteRT-LM list-of-parts arrays.
+# Canonical LiteRT-LM MiniJinja-compatible Inkling-2 chat template
+# (matches LiteRT-LM models/inkling2/chat_template.jinja).
 INKLING2_MINIJINJA_TEMPLATE = (
-    "{%- set role_map = {"
-    "'user': '<|message_user|>',"
-    " 'assistant': '<|message_model|>',"
-    " 'system': '<|message_system|>',"
-    " 'tool': '<|message_tool|>'"
+    "{%- set role_token = {\n"
+    "    'user': '<|message_user|>',\n"
+    "    'assistant': '<|message_model|>',\n"
+    "    'system': '<|message_system|>',\n"
+    "    'tool': '<|message_tool|>'\n"
     "} -%}\n"
-    "{%- macro format_content(content) -%}\n"
+    "\n"
+    "{%- macro emit_thinking_effort() -%}\n"
+    "    {%- if enable_thinking | default(true) -%}\n"
+    "        {{- '<|message_system|><|content_text|>"
+    "Thinking effort level: 0.9<|end_message|>' -}}\n"
+    "    {%- else -%}\n"
+    "        {{- '<|message_system|><|content_text|>"
+    "Thinking effort level: 0<|end_message|>' -}}\n"
+    "    {%- endif -%}\n"
+    "{%- endmacro -%}\n"
+    "\n"
+    "{%- macro format_content(content, role, msg_name='',"
+    " skip_empty_text=false) -%}\n"
+    "    {%- set rtok = role_token[role] ~ msg_name -%}\n"
     "    {%- if content is string -%}\n"
-    "        {{- content -}}\n"
-    "    {%- elif content is iterable and content is not mapping -%}\n"
+    "        {%- if content or not skip_empty_text -%}\n"
+    "            {{- rtok ~ '<|content_text|>' ~ content ~"
+    " '<|end_message|>' -}}\n"
+    "        {%- endif -%}\n"
+    "    {%- elif content is sequence and content is not string -%}\n"
     "        {%- for part in content -%}\n"
     "            {%- if part is string -%}\n"
-    "                {{- part -}}\n"
-    "            {%- elif 'text' in part -%}\n"
-    "                {{- part['text'] -}}\n"
+    "                {%- if part or not skip_empty_text -%}\n"
+    "                    {{- rtok ~ '<|content_text|>' ~ part ~"
+    " '<|end_message|>' -}}\n"
+    "                {%- endif -%}\n"
+    "            {%- elif part['type'] == 'tool_response' -%}\n"
+    "                {%- if role != 'tool' -%}\n"
+    "                    {{- raise_exception('Tool response content is only"
+    " supported for tool messages') -}}\n"
+    "                {%- endif -%}\n"
+    "                {%- set tool_name = part['name'] if 'name' in part and"
+    " part['name'] else msg_name -%}\n"
+    "                {%- set resp = part['response'] -%}\n"
+    "                {%- set resp_str = (resp | tojson) if (resp is mapping"
+    " or (resp is sequence and resp is not string)) else (resp | string)"
+    " -%}\n"
+    "                {{- '<|message_tool|>' ~ tool_name ~"
+    " '<|content_text|>' ~ resp_str ~ '<|end_message|>' -}}\n"
+    "            {%- elif 'type' not in part or part['type'] == 'text' -%}\n"
+    "                {%- set text_part = part['text'] if 'text' in part and"
+    " part['text'] is string else '' -%}\n"
+    "                {%- if text_part or not skip_empty_text -%}\n"
+    "                    {{- rtok ~ '<|content_text|>' ~ text_part ~"
+    " '<|end_message|>' -}}\n"
+    "                {%- endif -%}\n"
+    "            {%- elif part['type'] == 'image' -%}\n"
+    "                {%- if role not in ('user', 'tool') -%}\n"
+    "                    {{- raise_exception('Image content is only"
+    " supported for user and tool messages') -}}\n"
+    "                {%- endif -%}\n"
+    "                {{- rtok ~ '<|content_image|><|unused_200054|>"
+    "<|end_message|>' -}}\n"
+    "            {%- elif part['type'] in ('audio', 'video') -%}\n"
+    "                {{- raise_exception('Inkling 2 does not accept ' ~"
+    " part['type'] ~ ' input') -}}\n"
+    "            {%- else -%}\n"
+    "                {{- raise_exception('Unsupported content part type: '"
+    " ~ part['type']) -}}\n"
     "            {%- endif -%}\n"
     "        {%- endfor -%}\n"
     "    {%- endif -%}\n"
     "{%- endmacro -%}\n"
-    "{%- set has_leading_system = messages and messages[0]['role'] == 'system'"
+    "\n"
+    "{%- if tools -%}\n"
+    "    {{- '<|message_system|>tool_declare<|content_xml|>[' -}}\n"
+    "    {%- for tool in tools -%}\n"
+    "        {%- set fn = tool['function'] if 'function' in tool else tool"
     " -%}\n"
-    "{%- if has_leading_system -%}\n"
-    "    {{- '<|message_system|><|content_text|>' +"
-    " format_content(messages[0]['content']) + '<|end_message|>' -}}\n"
+    "        {%- set spec = {\n"
+    "            'description': (fn['description'] if 'description' in fn"
+    " and fn['description'] else ''),\n"
+    "            'name': fn['name'],\n"
+    "            'parameters': (fn['parameters'] if 'parameters' in fn and"
+    " fn['parameters'] else {}),\n"
+    "            'type': (tool['type'] if 'type' in tool and tool['type']"
+    " else 'function'),\n"
+    "        } -%}\n"
+    "        {{- spec | tojson -}}\n"
+    "        {%- if not loop.last -%},{%- endif -%}\n"
+    "    {%- endfor -%}\n"
+    "    {{- ']<|end_message|>' -}}\n"
     "{%- endif -%}\n"
-    "{%- if enable_thinking is defined and enable_thinking is false -%}\n"
-    "    {{- '<|message_system|><|content_text|>Thinking effort level: 0"
-    "<|end_message|>' -}}\n"
-    "{%- else -%}\n"
-    "    {{- '<|message_system|><|content_text|>Thinking effort level: 0.7"
-    "<|end_message|>' -}}\n"
-    "{%- endif -%}\n"
-    "{%- set rest_messages = messages[1:] if has_leading_system else messages"
+    "\n"
+    "{%- set state = namespace(effort_emitted=false) -%}\n"
+    "{%- for message in messages -%}\n"
+    "    {%- set role = message['role'] -%}\n"
+    "    {%- if role not in role_token -%}\n"
+    "        {{- raise_exception('Unknown message role: ' ~ role) -}}\n"
+    "    {%- endif -%}\n"
+    "    {%- if not state.effort_emitted and role != 'system' -%}\n"
+    "        {{- emit_thinking_effort() -}}\n"
+    "        {%- set state.effort_emitted = true -%}\n"
+    "    {%- endif -%}\n"
+    "    {%- set msg_name = message['name'] if 'name' in message and"
+    " message['name'] else '' -%}\n"
+    "    {%- set has_tool_calls = role == 'assistant' and 'tool_calls' in"
+    " message and message['tool_calls'] -%}\n"
+    "    {%- if 'content' in message and message['content'] -%}\n"
+    "        {{- format_content(message['content'], role, msg_name,"
+    " has_tool_calls) -}}\n"
+    "    {%- endif -%}\n"
+    "    {%- if has_tool_calls -%}\n"
+    "        {%- for tc in message['tool_calls'] -%}\n"
+    "            {%- set fn = tc['function'] if 'function' in tc else tc"
     " -%}\n"
-    "{%- for message in rest_messages -%}\n"
-    "    {%- set rtok = role_map[message['role']] -%}\n"
-    "    {{- rtok + '<|content_text|>' + format_content(message['content']) +"
-    " '<|end_message|>' -}}\n"
-    "    {%- if message['role'] == 'assistant' -%}\n"
+    "            {%- set args = fn['arguments'] if 'arguments' in fn and"
+    " fn['arguments'] is not none else {} -%}\n"
+    "            {{- '<|message_model|>' ~ fn['name'] ~"
+    " '<|content_invoke_tool_json|>{\"name\":' ~ (fn['name'] | tojson) ~"
+    " ',\"args\":' -}}\n"
+    "            {%- if args is string -%}\n"
+    "                {{- args if args else '{}' -}}\n"
+    "            {%- elif args is mapping -%}\n"
+    "                {{- '{' -}}\n"
+    "                {%- for key, value in args | dictsort -%}\n"
+    "                    {{- (key | tojson) ~ ':' ~ (value | tojson) -}}\n"
+    "                    {%- if not loop.last -%},{%- endif -%}\n"
+    "                {%- endfor -%}\n"
+    "                {{- '}' -}}\n"
+    "            {%- else -%}\n"
+    "                {{- '{}' -}}\n"
+    "            {%- endif -%}\n"
+    "            {{- '}<|end_message|>' -}}\n"
+    "        {%- endfor -%}\n"
+    "    {%- endif -%}\n"
+    "    {%- if role == 'assistant' -%}\n"
     "        {{- '<|content_model_end_sampling|>' -}}\n"
     "    {%- endif -%}\n"
     "{%- endfor -%}\n"
+    "\n"
+    "{%- if not state.effort_emitted and add_generation_prompt -%}\n"
+    "    {{- emit_thinking_effort() -}}\n"
+    "{%- endif -%}\n"
 )
 
 
@@ -77,7 +176,7 @@ def build_inkling2_loop_llm_metadata(
     exported_model_artifacts: Any,
     llm_metadata: llm_metadata_pb2.LlmMetadata | Any,
 ) -> Any:
-  """Populates Inkling-2-Mini `LlmMetadata` (stop tokens, template, thought)."""
+  """Populates fallback Inkling-2-Mini `LlmMetadata` when canonical is unused."""
   del exported_model_artifacts
   text_cfg = getattr(source_model_artifacts, "text_model_config", None)
   if text_cfg is None:
@@ -90,17 +189,54 @@ def build_inkling2_loop_llm_metadata(
   entry = llm_metadata.stop_tokens.add()
   entry.token_ids.ids.append(eos_id)
 
+  if (
+      hasattr(llm_metadata, "pad_token")
+      and not llm_metadata.pad_token.WhichOneof("token_union")
+  ):
+    llm_metadata.pad_token.token_str = INKLING2_PAD_TOKEN
+
   override_tpl = getattr(export_config, "jinja_chat_template_override", None)
   if not override_tpl:
     llm_metadata.jinja_prompt_template = INKLING2_MINIJINJA_TEMPLATE
+    if hasattr(llm_metadata, "prompt_templates") and llm_metadata.HasField(
+        "prompt_templates"
+    ):
+      llm_metadata.ClearField("prompt_templates")
 
   if hasattr(llm_metadata, "supports_thinking"):
     llm_metadata.supports_thinking = True
+  if hasattr(llm_metadata, "supports_function_calling"):
+    llm_metadata.supports_function_calling = True
   if hasattr(llm_metadata, "channels") and not llm_metadata.channels:
     channel = llm_metadata.channels.add()
     channel.channel_name = "thought"
     channel.start = "<|message_model|><|content_thinking|>"
     channel.end = "<|end_message|>"
+    if hasattr(channel, "is_reasoning_channel"):
+      channel.is_reasoning_channel = True
+
+  if (
+      hasattr(llm_metadata, "text_content_config")
+      and not llm_metadata.HasField("text_content_config")
+  ):
+    llm_metadata.text_content_config.start = "<|message_model|><|content_text|>"
+    llm_metadata.text_content_config.end = "<|end_message|>"
+    if (
+        hasattr(llm_metadata, "min_runtime_version")
+        and not llm_metadata.min_runtime_version
+    ):
+      llm_metadata.min_runtime_version = INKLING2_MIN_RUNTIME_VERSION
+
+  if (
+      hasattr(llm_metadata, "tool_call_config")
+      and not llm_metadata.HasField("tool_call_config")
+      and hasattr(llm_metadata.tool_call_config, "json_syntax")
+  ):
+    llm_metadata.tool_call_config.fence_start = "<|message_model|>"
+    llm_metadata.tool_call_config.fence_end = "<|end_message|>"
+    llm_metadata.tool_call_config.json_syntax.payload_marker = (
+        "<|content_invoke_tool_json|>"
+    )
 
   if hasattr(llm_metadata, "llm_model_type") and (
       not llm_metadata.llm_model_type.WhichOneof("model_type")

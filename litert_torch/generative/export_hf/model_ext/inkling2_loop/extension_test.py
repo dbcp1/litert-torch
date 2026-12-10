@@ -128,6 +128,9 @@ class Inkling2LoopExtensionTest(absltest.TestCase):
   def test_export_defaults_enable_v2(self):
     defaults = inkling2_ext.Inkling2LoopExtension().get_export_defaults({})
     self.assertTrue(defaults.export_kwargs["use_v2"])
+    self.assertEqual(
+        defaults.export_kwargs["litert_lm_llm_metadata_override"], "inkling2"
+    )
     # Sampler defaults should defer to the checkpoint's generation_config.json.
     self.assertNotIn("sampler_top_k", defaults.export_kwargs)
     self.assertNotIn("sampler_top_p", defaults.export_kwargs)
@@ -808,19 +811,54 @@ class Inkling2LoopExtensionTest(absltest.TestCase):
     export_cfg = exportable_module_config.ExportableModuleConfig(
         model="inkling2_loop", cache_length=16, batch_size=1
     )
+    base_meta = llm_metadata_pb2.LlmMetadata()
+    base_meta.prompt_templates.user.prefix = "stale"
     meta = inkling2_metadata.build_inkling2_loop_llm_metadata(
-        _Artifacts(), export_cfg, None, llm_metadata_pb2.LlmMetadata()
+        _Artifacts(), export_cfg, None, base_meta
     )
     self.assertTrue(meta.supports_thinking)
+    if hasattr(meta, "supports_function_calling"):
+      self.assertTrue(meta.supports_function_calling)
     self.assertEqual(meta.max_num_tokens, 16)
     self.assertEqual(
         meta.jinja_prompt_template,
         inkling2_metadata.INKLING2_MINIJINJA_TEMPLATE,
     )
+    if hasattr(meta, "prompt_templates"):
+      self.assertFalse(meta.HasField("prompt_templates"))
+    if hasattr(meta, "pad_token"):
+      self.assertEqual(meta.pad_token.token_str, "<|endoftext|>")
     self.assertLen(meta.stop_tokens, 1)
     self.assertEqual(list(meta.stop_tokens[0].token_ids.ids), [200006])
     self.assertLen(meta.channels, 1)
     self.assertEqual(meta.channels[0].channel_name, "thought")
+    if hasattr(meta.channels[0], "is_reasoning_channel"):
+      self.assertTrue(meta.channels[0].is_reasoning_channel)
+    if hasattr(meta, "text_content_config"):
+      self.assertEqual(
+          meta.text_content_config.start, "<|message_model|><|content_text|>"
+      )
+      self.assertEqual(meta.text_content_config.end, "<|end_message|>")
+      if hasattr(meta, "min_runtime_version"):
+        self.assertEqual(meta.min_runtime_version, "0.21.0")
+    if hasattr(meta, "tool_call_config") and hasattr(
+        meta.tool_call_config, "json_syntax"
+    ):
+      self.assertEqual(meta.tool_call_config.fence_start, "<|message_model|>")
+      self.assertEqual(meta.tool_call_config.fence_end, "<|end_message|>")
+      self.assertEqual(
+          meta.tool_call_config.json_syntax.payload_marker,
+          "<|content_invoke_tool_json|>",
+      )
+
+    # Existing tokenizer pad_token should be preserved.
+    custom_pad_meta = llm_metadata_pb2.LlmMetadata()
+    if hasattr(custom_pad_meta, "pad_token"):
+      custom_pad_meta.pad_token.token_str = "<custom_pad>"
+      custom_pad_meta = inkling2_metadata.build_inkling2_loop_llm_metadata(
+          _Artifacts(), export_cfg, None, custom_pad_meta
+      )
+      self.assertEqual(custom_pad_meta.pad_token.token_str, "<custom_pad>")
 
   def test_torch_export_prefill_and_decode_rank_le_4(self):
     cfg = _tiny_config()
@@ -956,6 +994,7 @@ class Inkling2LoopExtensionTest(absltest.TestCase):
           quantization_recipe=recipe_path,
           use_v2=True,
           bundle_litert_lm=True,
+          litert_lm_llm_metadata_override="none",
           apply_gpu_composites=False,
           externalize_weights=False,
           delete_in_memory_params=True,
@@ -1041,6 +1080,7 @@ class Inkling2LoopExtensionTest(absltest.TestCase):
           experimental_use_fp16=False,
           use_v2=True,
           bundle_litert_lm=True,
+          litert_lm_llm_metadata_override="none",
           keep_temporary_files=True,
           apply_gpu_composites=True,
           externalize_weights=False,

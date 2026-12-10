@@ -269,6 +269,7 @@ class Inkling2LoopExtension(extension_lib.ModelExtension):
     export_kwargs: dict[str, Any] = {
         "use_v2": True,
         "use_jinja_template": True,
+        "litert_lm_llm_metadata_override": "inkling2",
         "cache_length": 4096,
         "apply_gpu_composites": True,
         "use_sdpa_composite": False,
